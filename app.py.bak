@@ -1,0 +1,861 @@
+#!/usr/bin/env python3
+"""
+Dyslexia-Friendly Text Tool (Tkinter, single-file)
+Now with:
+- Full-screen Focus Reading (word/sentence pacing, WPM)
+- Custom colour pickers for BG/FG (saved)
+- Word spacing control (during Transform)
+- Line spacing control (live)
+- Export to PDF (ReportLab)
+- Accessibility: tooltips, shortcuts, optional current-line highlight
+"""
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, colorchooser
+from tkinter import font as tkfont
+import re
+import threading
+import json
+from pathlib import Path
+from typing import Dict, Tuple, Optional
+import textwrap
+import time
+
+# ---------- Optional libs ----------
+try:
+    import pyttsx3  # type: ignore
+    TTS_AVAILABLE = True
+except Exception:
+    pyttsx3 = None  # type: ignore
+    TTS_AVAILABLE = False
+
+try:
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas as pdf_canvas
+    from reportlab.lib.colors import Color
+    REPORTLAB_AVAILABLE = True
+except Exception:
+    REPORTLAB_AVAILABLE = False
+
+# ---------- Constants ----------
+DEFAULT_WRAP = 70
+MIN_WRAP = 30
+MAX_WRAP = 120
+
+DEFAULT_BIONIC_ENABLED = False
+DEFAULT_BIONIC_INTENSITY = 40.0  # percent
+
+DEFAULT_FONT_SIZE = 16
+PREFERRED_FONTS = [
+    "OpenDyslexic", "OpenDyslexic3", "OpenDyslexic Mono",
+    "Comic Sans MS", "Arial", "Verdana"
+]
+EXTRA_FONTS = ["Helvetica", "Times New Roman", "Georgia"]
+
+THEMES: Dict[str, Tuple[str, str]] = {
+    "Cream": ("#FFF8E1", "#1A1A1A"),
+    "Ivory": ("#FFFFF0", "#1A1A1A"),
+    "Pastel Yellow": ("#FFF3BF", "#1A1A1A"),
+    "Pastel Green": ("#E8F5E9", "#1A1A1A"),
+    "Light Grey": ("#F2F2F2", "#1A1A1A"),
+    "Dark": ("#1E1E1E", "#E6E6E6"),
+}
+
+SETTINGS_PATH = Path.home() / ".dyslexia_tool_settings.json"
+
+# spacing limits
+MIN_WORD_SPACING = 0     # extra spaces added (0..3)
+MAX_WORD_SPACING = 3
+MIN_LINE_SPACING = 0     # pixels added between lines (0..20)
+MAX_LINE_SPACING = 20
+
+# Focus reading defaults
+DEFAULT_WPM = 220
+FOCUS_UNIT_WORD = "word"
+FOCUS_UNIT_SENTENCE = "sentence"
+
+
+# ---------- Small helpers ----------
+def clamp(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+class Tooltip:
+    """Minimal tooltip helper."""
+    def __init__(self, widget, text: str, delay_ms: int = 600):
+        self.widget = widget
+        self.text = text
+        self.delay_ms = delay_ms
+        self.tip = None
+        self.after_id = None
+        widget.bind("<Enter>", self._schedule)
+        widget.bind("<Leave>", self._hide)
+        widget.bind("<ButtonPress>", self._hide)
+
+    def _schedule(self, _=None):
+        self.after_id = self.widget.after(self.delay_ms, self._show)
+
+    def _show(self):
+        if self.tip or not self.text:
+            return
+        x, y, cx, cy = self.widget.bbox("insert") if self.widget == getattr(self.widget, "text", None) else (0, 0, 0, 0)
+        x += self.widget.winfo_rootx() + 20
+        y += self.widget.winfo_rooty() + 20
+        self.tip = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        label = tk.Label(tw, text=self.text, justify="left",
+                         background="#FFFFE0", relief="solid", borderwidth=1,
+                         font=("TkDefaultFont", 9))
+        label.pack(ipadx=6, ipy=3)
+
+    def _hide(self, _=None):
+        if self.after_id:
+            try:
+                self.widget.after_cancel(self.after_id)
+            except Exception:
+                pass
+            self.after_id = None
+        if self.tip:
+            self.tip.destroy()
+            self.tip = None
+
+
+class DyslexiaTextTool(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Dyslexia-Friendly Text Tool")
+        self.geometry("1100x720")
+        self.minsize(800, 520)
+
+        self.pre_transform_text = ""
+
+        # TTS
+        self.tts_engine = None
+        self.tts_thread = None
+        self.tts_running = False
+        if TTS_AVAILABLE:
+            try:
+                self.tts_engine = pyttsx3.init()
+            except Exception:
+                self.tts_engine = None
+
+        # Clean shutdown
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        # Layout
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(0, weight=1)
+
+        self.controls = ttk.Frame(self, padding=10)
+        self.controls.grid(row=0, column=0, sticky="nsw")
+        self.controls.columnconfigure(0, weight=1)
+
+        self.text_frame = ttk.Frame(self, padding=(0, 10, 10, 10))
+        self.text_frame.grid(row=0, column=1, sticky="nsew")
+        self.text_frame.rowconfigure(0, weight=1)
+        self.text_frame.columnconfigure(0, weight=1)
+
+        # File ops
+        file_box = ttk.LabelFrame(self.controls, text="File")
+        file_box.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        btn_open = ttk.Button(file_box, text="Open", command=self.open_file)
+        btn_save = ttk.Button(file_box, text="Save", command=self.save_file)
+        btn_reset = ttk.Button(file_box, text="Reset", command=self.reset)
+        btn_export = ttk.Button(file_box, text="Export PDF", command=self.export_pdf)
+        btn_open.grid(row=0, column=0, padx=5, pady=5, sticky="ew")
+        btn_save.grid(row=0, column=1, padx=5, pady=5, sticky="ew")
+        btn_reset.grid(row=0, column=2, padx=5, pady=5, sticky="ew")
+        btn_export.grid(row=0, column=3, padx=5, pady=5, sticky="ew")
+        Tooltip(btn_open, "Open a .txt file")
+        Tooltip(btn_save, "Save current text to file")
+        Tooltip(btn_reset, "Restore text and defaults")
+        Tooltip(btn_export, "Create a PDF with current font size & colours")
+
+        # Transform controls
+        transform_box = ttk.LabelFrame(self.controls, text="Transform")
+        transform_box.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        transform_box.columnconfigure(0, weight=1)
+
+        ttk.Label(transform_box, text="Line length (characters):").grid(row=0, column=0, sticky="w", padx=5, pady=(6,0))
+        self.wrap_var = tk.IntVar(value=DEFAULT_WRAP)
+        self.wrap_slider = ttk.Scale(transform_box, from_=MIN_WRAP, to=MAX_WRAP, orient="horizontal",
+                                     command=self._on_wrap_changed)
+        self.wrap_slider.grid(row=1, column=0, sticky="ew", padx=5)
+        self.wrap_label = ttk.Label(transform_box, text=f"{self.wrap_var.get()}")
+        self.wrap_label.grid(row=1, column=1, sticky="w", padx=5)
+        self.wrap_slider.set(self.wrap_var.get())
+
+        self.bionic_var = tk.BooleanVar(value=DEFAULT_BIONIC_ENABLED)
+        ttk.Checkbutton(transform_box, text="Enable Bionic Reading", variable=self.bionic_var).grid(
+            row=2, column=0, sticky="w", padx=5, pady=(8,0)
+        )
+
+        ttk.Label(transform_box, text="Bionic intensity (% of word):").grid(row=3, column=0, sticky="w", padx=5, pady=(6,0))
+        self.bionic_intensity = tk.DoubleVar(value=DEFAULT_BIONIC_INTENSITY)
+        self.bionic_slider = ttk.Scale(transform_box, from_=20, to=60, orient="horizontal",
+                                       command=self._on_bionic_changed)
+        self.bionic_slider.grid(row=4, column=0, sticky="ew", padx=5)
+        self.bionic_label = ttk.Label(transform_box, text=f"{int(self.bionic_intensity.get())}%")
+        self.bionic_label.grid(row=4, column=1, sticky="w", padx=5)
+        self.bionic_slider.set(self.bionic_intensity.get())
+
+        # Spacing controls
+        spacing_box = ttk.LabelFrame(self.controls, text="Spacing")
+        spacing_box.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        ttk.Label(spacing_box, text="Word spacing (extra spaces):").grid(row=0, column=0, sticky="w", padx=5, pady=(6,0))
+        self.word_spacing = tk.IntVar(value=0)
+        self.word_spacing_slider = ttk.Scale(spacing_box, from_=MIN_WORD_SPACING, to=MAX_WORD_SPACING,
+                                             orient="horizontal", command=self._on_word_spacing_changed)
+        self.word_spacing_slider.grid(row=1, column=0, sticky="ew", padx=5)
+        self.word_spacing_label = ttk.Label(spacing_box, text=str(self.word_spacing.get()))
+        self.word_spacing_label.grid(row=1, column=1, sticky="w", padx=5)
+
+        ttk.Label(spacing_box, text="Line spacing (+px):").grid(row=2, column=0, sticky="w", padx=5, pady=(6,0))
+        self.line_spacing = tk.IntVar(value=0)
+        self.line_spacing_slider = ttk.Scale(spacing_box, from_=MIN_LINE_SPACING, to=MAX_LINE_SPACING,
+                                             orient="horizontal", command=self._on_line_spacing_changed)
+        self.line_spacing_slider.grid(row=3, column=0, sticky="ew", padx=5)
+        self.line_spacing_label = ttk.Label(spacing_box, text=str(self.line_spacing.get()))
+        self.line_spacing_label.grid(row=3, column=1, sticky="w", padx=5)
+
+        # Font & colours
+        font_box = ttk.LabelFrame(self.controls, text="Font & Colours")
+        font_box.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        ttk.Label(font_box, text="Font family:").grid(row=0, column=0, sticky="w", padx=5, pady=(6,0))
+        try:
+            available = sorted(set(tkfont.families()))
+        except Exception:
+            available = []
+        self.font_choices = [f for f in PREFERRED_FONTS if f in available] or PREFERRED_FONTS
+        for extra in EXTRA_FONTS:
+            if extra not in self.font_choices and (not available or extra in available):
+                self.font_choices.append(extra)
+        self.font_family = tk.StringVar(value=self.font_choices[0])
+        self.font_dropdown = ttk.Combobox(font_box, textvariable=self.font_family, values=self.font_choices, state="readonly")
+        self.font_dropdown.grid(row=1, column=0, sticky="ew", padx=5)
+        self.font_dropdown.bind("<<ComboboxSelected>>", lambda e: (self.apply_settings(), self.save_settings()))
+
+        ttk.Label(font_box, text="Font size:").grid(row=2, column=0, sticky="w", padx=5, pady=(6,0))
+        self.font_size = tk.IntVar(value=DEFAULT_FONT_SIZE)
+        self.font_size_spin = ttk.Spinbox(font_box, from_=12, to=72, textvariable=self.font_size, width=5,
+                                          command=lambda: (self.apply_settings(), self.save_settings()))
+        self.font_size_spin.grid(row=3, column=0, sticky="w", padx=5)
+
+        ttk.Label(font_box, text="Theme:").grid(row=4, column=0, sticky="w", padx=5, pady=(6,0))
+        self.themes = THEMES.copy()
+        self.theme_name = tk.StringVar(value="Cream")
+        self.theme_dropdown = ttk.Combobox(font_box, textvariable=self.theme_name, values=list(self.themes.keys()),
+                                           state="readonly")
+        self.theme_dropdown.grid(row=5, column=0, sticky="ew", padx=5)
+        self.theme_dropdown.bind("<<ComboboxSelected>>", lambda e: (self.apply_settings(), self.save_settings()))
+
+        # Custom colour pickers
+        colour_box = ttk.Frame(font_box)
+        colour_box.grid(row=6, column=0, sticky="ew", padx=5, pady=(6,0))
+        btn_bg = ttk.Button(colour_box, text="Pick Background", command=self.pick_bg_color)
+        btn_fg = ttk.Button(colour_box, text="Pick Text", command=self.pick_fg_color)
+        btn_bg.grid(row=0, column=0, padx=(0,5), sticky="ew")
+        btn_fg.grid(row=0, column=1, sticky="ew")
+        Tooltip(btn_bg, "Choose a custom background colour")
+        Tooltip(btn_fg, "Choose a custom text colour")
+
+        # Focus reading controls
+        focus_box = ttk.LabelFrame(self.controls, text="Focus Reading")
+        focus_box.grid(row=4, column=0, sticky="ew", pady=(0, 10))
+        ttk.Label(focus_box, text="Unit:").grid(row=0, column=0, sticky="w", padx=5, pady=(6,0))
+        self.focus_unit = tk.StringVar(value=FOCUS_UNIT_WORD)
+        ttk.Radiobutton(focus_box, text="Word", variable=self.focus_unit, value=FOCUS_UNIT_WORD).grid(row=1, column=0, sticky="w", padx=5)
+        ttk.Radiobutton(focus_box, text="Sentence", variable=self.focus_unit, value=FOCUS_UNIT_SENTENCE).grid(row=1, column=1, sticky="w", padx=5)
+
+        ttk.Label(focus_box, text="WPM:").grid(row=2, column=0, sticky="w", padx=5)
+        self.wpm = tk.IntVar(value=DEFAULT_WPM)
+        self.wpm_spin = ttk.Spinbox(focus_box, from_=80, to=600, textvariable=self.wpm, width=6)
+        self.wpm_spin.grid(row=2, column=1, sticky="w", padx=5)
+
+        btn_focus = ttk.Button(focus_box, text="Start Focus Mode", command=self.start_focus_mode)
+        btn_focus.grid(row=3, column=0, columnspan=2, sticky="ew", padx=5, pady=(6, 0))
+        Tooltip(btn_focus, "Full-screen pacing view — press ESC to exit")
+
+        # Transform & speak buttons
+        ttk.Button(transform_box, text="Transform text", command=self.transform).grid(row=5, column=0, sticky="ew", padx=5, pady=(10, 5))
+        if TTS_AVAILABLE and self.tts_engine is not None:
+            btn_speak = ttk.Button(transform_box, text="Speak", command=self.speak_text)
+            btn_stop = ttk.Button(transform_box, text="Stop Speaking", command=self.stop_speaking)
+            btn_speak.grid(row=6, column=0, sticky="ew", padx=5, pady=2)
+            btn_stop.grid(row=7, column=0, sticky="ew", padx=5, pady=(0,6))
+            Tooltip(btn_speak, "Text-to-speech (reads selection if highlighted)")
+            Tooltip(btn_stop, "Stop text-to-speech")
+        else:
+            disabled = ttk.Button(transform_box, text="Speak (pyttsx3 not installed)")
+            disabled.state(["disabled"])
+            disabled.grid(row=6, column=0, sticky="ew", padx=5, pady=2)
+
+        # Text widget + scroll
+        self.text = tk.Text(self.text_frame, wrap="word", undo=True)
+        self.text.grid(row=0, column=0, sticky="nsew")
+        self.text.config(width=self.wrap_var.get())
+        yscroll = ttk.Scrollbar(self.text_frame, orient="vertical", command=self.text.yview)
+        yscroll.grid(row=0, column=1, sticky="ns")
+        self.text["yscrollcommand"] = yscroll.set
+
+        # Bionic + current line tags
+        self.current_font = (self.font_family.get(), self.font_size.get())
+        self.text.configure(font=self.current_font)
+        self.text.tag_configure("bionic", font=(self.font_family.get(), self.font_size.get(), "bold"))
+        self.text.tag_configure("current_line", background="#e6f7ff")
+
+        # Status bar (left: messages, right: live counts)
+        status_bar = ttk.Frame(self)
+        status_bar.grid(row=1, column=0, columnspan=2, sticky="ew")
+        status_bar.columnconfigure(0, weight=1)
+        self.status = ttk.Label(status_bar, text="Ready", anchor="w")
+        self.status.grid(row=0, column=0, sticky="ew", padx=(8, 0))
+        self.stats = ttk.Label(status_bar, text="0 words | 0 chars | 0 lines", anchor="e")
+        self.stats.grid(row=0, column=1, sticky="e", padx=(0, 8))
+
+        # Shortcuts
+        self.bind_all("<Control-o>", lambda e: self.open_file())
+        self.bind_all("<Control-s>", lambda e: self.save_file())
+        self.bind_all("<Control-Return>", lambda e: self.transform())
+        self.bind_all("<Control-Key-0>", lambda e: self.reset())
+        self.bind_all("<Control-minus>", lambda e: self._bump_font(-1))
+        self.bind_all("<Control-equal>", lambda e: self._bump_font(1))
+        self.bind_all("<Control-underscore>", lambda e: self._bump_font(-1))
+        self.bind_all("<Control-bracketright>", lambda e: self._bump_wrap(5))
+        self.bind_all("<Control-bracketleft>", lambda e: self._bump_wrap(-5))
+        self.bind_all("<KeyRelease>", self._update_current_line_highlight)
+        self.bind_all("<ButtonRelease-1>", self._update_current_line_highlight)
+
+        # Track edits for live stats
+        self.text.bind("<<Modified>>", self._on_text_modified)
+
+        # Initial theme
+        self.apply_settings()
+
+        starter = (
+            "Paste or open text here.\n\n"
+            "Tip: Use the controls to adjust line length, font, and theme. "
+            "Turn on Bionic Reading and press 'Transform text' to bold the first part of each word."
+        )
+        self.text.insert("1.0", starter)
+        self.pre_transform_text = self.text.get("1.0", "end-1c")
+        self._update_stats_from_text()
+
+        # Load settings last (overrides defaults)
+        self.load_settings()
+        self.apply_settings()
+        self.text.config(width=self.wrap_var.get())
+        self.wrap_label.config(text=str(self.wrap_var.get()))
+        self.bionic_label.config(text=f"{int(self.bionic_intensity.get())}%")
+        self.word_spacing_label.config(text=str(int(self.word_spacing.get())))
+        self.line_spacing_label.config(text=str(int(self.line_spacing.get())))
+        self._update_stats_from_text()
+        self._update_current_line_highlight()
+
+    # ---------- UI helpers ----------
+    def _on_wrap_changed(self, *_):
+        value = int(float(self.wrap_slider.get()))
+        self.wrap_var.set(value)
+        self.wrap_label.config(text=str(value))
+        self.text.config(width=value)
+        self.save_settings()
+
+    def _on_bionic_changed(self, *_):
+        value = int(float(self.bionic_slider.get()))
+        self.bionic_intensity.set(value)
+        self.bionic_label.config(text=f"{value}%")
+        self.save_settings()
+
+    def _on_word_spacing_changed(self, *_):
+        value = int(float(self.word_spacing_slider.get()))
+        self.word_spacing.set(value)
+        self.word_spacing_label.config(text=str(value))
+        self.save_settings()
+
+    def _on_line_spacing_changed(self, *_):
+        value = int(float(self.line_spacing_slider.get()))
+        self.line_spacing.set(value)
+        self.line_spacing_label.config(text=str(value))
+        # apply as tag spacing for entire widget
+        self.text.tag_configure("linespace", spacing1=value, spacing2=value, spacing3=value)
+        self.text.tag_add("linespace", "1.0", "end")
+        self.save_settings()
+
+    def _bump_font(self, delta: int):
+        new_size = clamp(self.font_size.get() + delta, 12, 72)
+        self.font_size.set(new_size)
+        self.apply_settings()
+        self.save_settings()
+
+    def _bump_wrap(self, delta: int):
+        new_wrap = clamp(self.wrap_var.get() + delta, MIN_WRAP, MAX_WRAP)
+        self.wrap_var.set(new_wrap)
+        self.wrap_slider.set(new_wrap)
+        self.wrap_label.config(text=str(new_wrap))
+        self.text.config(width=new_wrap)
+        self.save_settings()
+
+    def _update_current_line_highlight(self, *_):
+        # Highlight current insertion line
+        try:
+            self.text.tag_remove("current_line", "1.0", "end")
+            index = self.text.index("insert")
+            line = index.split(".")[0]
+            self.text.tag_add("current_line", f"{line}.0", f"{line}.0 lineend +1c")
+        except Exception:
+            pass
+
+    def apply_settings(self):
+        fam = self.font_family.get()
+        size = self.font_size.get()
+        self.current_font = (fam, size)
+        self.text.configure(font=self.current_font)
+        self.text.tag_configure("bionic", font=(fam, size, "bold"))
+
+        # Colours: theme first, then custom overrides if present
+        bg, fg = self.themes[self.theme_name.get()]
+        # If custom colours saved, they are stored in settings; ensure local overrides exist
+        custom = getattr(self, "_custom_colours", None)
+        if custom:
+            bg = custom.get("bg", bg)
+            fg = custom.get("fg", fg)
+        self.text.configure(bg=bg, fg=fg, insertbackground=fg)
+
+        # line spacing tag re-apply after font change
+        self.text.tag_configure("linespace", spacing1=self.line_spacing.get(),
+                                spacing2=self.line_spacing.get(), spacing3=self.line_spacing.get())
+        self.text.tag_add("linespace", "1.0", "end")
+
+    # ---------- Settings persist ----------
+    def load_settings(self):
+        try:
+            if SETTINGS_PATH.exists():
+                data = json.load(SETTINGS_PATH.open("r", encoding="utf-8"))
+                self.font_family.set(data.get("font_family", self.font_family.get()))
+                self.font_size.set(int(data.get("font_size", self.font_size.get())))
+                theme = data.get("theme_name", self.theme_name.get())
+                if theme in self.themes:
+                    self.theme_name.set(theme)
+                self.wrap_var.set(int(data.get("wrap", self.wrap_var.get())))
+                self.wrap_slider.set(self.wrap_var.get())
+                self.bionic_var.set(bool(data.get("bionic_enabled", self.bionic_var.get())))
+                self.bionic_intensity.set(float(data.get("bionic_intensity", self.bionic_intensity.get())))
+                self.bionic_slider.set(self.bionic_intensity.get())
+                self.word_spacing.set(int(data.get("word_spacing", self.word_spacing.get())))
+                self.word_spacing_slider.set(self.word_spacing.get())
+                self.line_spacing.set(int(data.get("line_spacing", self.line_spacing.get())))
+                self.line_spacing_slider.set(self.line_spacing.get())
+                # custom colours
+                custom_bg = data.get("custom_bg")
+                custom_fg = data.get("custom_fg")
+                if custom_bg or custom_fg:
+                    self._custom_colours = {"bg": custom_bg, "fg": custom_fg}
+        except Exception:
+            pass
+
+    def save_settings(self):
+        try:
+            current_bg = self.text.cget("bg")
+            current_fg = self.text.cget("fg")
+            theme_name = self.theme_name.get()
+            # If colours differ from theme defaults, store as custom
+            theme_bg, theme_fg = self.themes[theme_name]
+            custom_bg = current_bg if current_bg != theme_bg else None
+            custom_fg = current_fg if current_fg != theme_fg else None
+            if custom_bg or custom_fg:
+                self._custom_colours = {"bg": custom_bg, "fg": custom_fg}
+            else:
+                self._custom_colours = None
+
+            data = {
+                "font_family": self.font_family.get(),
+                "font_size": int(self.font_size.get()),
+                "theme_name": theme_name,
+                "wrap": int(self.wrap_var.get()),
+                "bionic_enabled": bool(self.bionic_var.get()),
+                "bionic_intensity": float(self.bionic_intensity.get()),
+                "word_spacing": int(self.word_spacing.get()),
+                "line_spacing": int(self.line_spacing.get()),
+                "custom_bg": self._custom_colours.get("bg") if getattr(self, "_custom_colours", None) else None,
+                "custom_fg": self._custom_colours.get("fg") if getattr(self, "_custom_colours", None) else None,
+            }
+            SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    # ---------- Colour pickers ----------
+    def pick_bg_color(self):
+        colour = colorchooser.askcolor(title="Pick Background Colour")
+        if colour and colour[1]:
+            bg = colour[1]
+            fg = self.text.cget("fg")
+            self._custom_colours = {"bg": bg, "fg": fg}
+            self.apply_settings()
+            self.save_settings()
+
+    def pick_fg_color(self):
+        colour = colorchooser.askcolor(title="Pick Text Colour")
+        if colour and colour[1]:
+            fg = colour[1]
+            bg = self.text.cget("bg")
+            self._custom_colours = {"bg": bg, "fg": fg}
+            self.apply_settings()
+            self.save_settings()
+
+    # ---------- File ops ----------
+    def open_file(self):
+        path = filedialog.askopenfilename(
+            title="Open text file",
+            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not open file:\n{e}")
+            return
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", content)
+        self.pre_transform_text = content
+        self.status.config(text=f"Opened: {path}")
+        self._update_stats_from_text()
+        self._update_current_line_highlight()
+
+    def save_file(self):
+        path = filedialog.asksaveasfilename(
+            title="Save file as",
+            defaultextension=".txt",
+            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            content = self.text.get("1.0", "end-1c")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+            self.status.config(text=f"Saved: {path}")
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not save file:\n{e}")
+
+    # ---------- Export PDF ----------
+    def export_pdf(self):
+        path = filedialog.asksaveasfilename(
+            title="Export PDF as",
+            defaultextension=".pdf",
+            filetypes=[("PDF", "*.pdf")],
+        )
+        if not path:
+            return
+
+        if not REPORTLAB_AVAILABLE:
+            messagebox.showinfo(
+                "ReportLab required",
+                "PDF export needs ReportLab.\n\nInstall it with:\n\n  pip install reportlab"
+            )
+            return
+
+        try:
+            text = self.text.get("1.0", "end-1c")
+            c = pdf_canvas.Canvas(path, pagesize=A4)
+            width, height = A4
+
+            # Colours
+            def hex_to_rgb_frac(hx):
+                hx = hx.lstrip("#")
+                r = int(hx[0:2], 16) / 255.0
+                g = int(hx[2:4], 16) / 255.0
+                b = int(hx[4:6], 16) / 255.0
+                return r, g, b
+
+            bg = self.text.cget("bg")
+            fg = self.text.cget("fg")
+            br, bgc, bb = hex_to_rgb_frac(bg)
+            fr, fgx, fb = hex_to_rgb_frac(fg)
+
+            # Background
+            c.setFillColor(Color(br, bgc, bb))
+            c.rect(0, 0, width, height, fill=True, stroke=False)
+
+            # Text
+            c.setFillColor(Color(fr, fgx, fb))
+            # Choose a base font. ReportLab doesn't know system fonts by default, so use Helvetica.
+            # Approximate size mapping (points roughly match Tk size)
+            font_size = int(self.font_size.get())
+            c.setFont("Helvetica", font_size)
+
+            # Margins & wrapping
+            left_margin = 50
+            right_margin = 50
+            top_margin = 50
+            usable_width = width - left_margin - right_margin
+
+            # Wrap lines at approx characters based on your wrap setting and font size
+            # Simple approach: use textwrap on characters to keep it consistent.
+            wrap_chars = clamp(self.wrap_var.get(), 30, 120)
+            y = height - top_margin
+            line_height = font_size * (1.2 + (self.line_spacing.get() / 20.0))
+
+            for para in text.splitlines():
+                if not para.strip():
+                    y -= line_height
+                    continue
+                wrapped = textwrap.wrap(para, width=wrap_chars)
+                for line in wrapped:
+                    if y < 40:
+                        c.showPage()
+                        # redraw background:
+                        c.setFillColor(Color(br, bgc, bb))
+                        c.rect(0, 0, width, height, fill=True, stroke=False)
+                        c.setFillColor(Color(fr, fgx, fb))
+                        c.setFont("Helvetica", font_size)
+                        y = height - top_margin
+                    c.drawString(left_margin, y, line)
+                    y -= line_height
+
+            c.save()
+            self.status.config(text=f"Exported PDF: {path}")
+        except Exception as e:
+            messagebox.showerror("Export error", f"Could not export PDF:\n{e}")
+
+    # ---------- Transform ----------
+    def transform(self):
+        """
+        Applies:
+        - Optional Bionic Reading (bold first part of each word)
+        - Optional word spacing (adds extra spaces)
+        - Re-applies theme/font/line spacing
+        """
+        self.pre_transform_text = self.text.get("1.0", "end-1c")
+        content = self.pre_transform_text
+        self.text.delete("1.0", "end")
+
+        extra_spaces = " " * int(self.word_spacing.get())
+        if self.bionic_var.get():
+            tokens = re.findall(r"\w+|\s+|[^\w\s]+", content, flags=re.UNICODE)
+            ratio = clamp(self.bionic_intensity.get() / 100.0, 0.2, 0.8)
+            for tok in tokens:
+                if re.match(r"\w+", tok):
+                    k = max(1, int(len(tok) * ratio))
+                    # apply word spacing only to actual spaces, not inside words
+                    self.text.insert("end", tok[:k], ("bionic",))
+                    self.text.insert("end", tok[k:])
+                else:
+                    # Expand only plain spaces for "word spacing"
+                    if tok.isspace():
+                        tok = tok.replace(" ", " " + extra_spaces)
+                    self.text.insert("end", tok)
+        else:
+            # No bionic; just apply spacing to whitespace
+            tokens = re.findall(r"\s+|[^\s]+", content, flags=re.UNICODE)
+            for tok in tokens:
+                if tok.isspace():
+                    tok = tok.replace(" ", " " + extra_spaces)
+                self.text.insert("end", tok)
+
+        self.apply_settings()
+        self.status.config(text="Transformed. (Ctrl+Enter to re-apply)")
+        self._update_stats_from_text()
+        self._update_current_line_highlight()
+
+    def reset(self):
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", self.pre_transform_text)
+
+        self.wrap_var.set(DEFAULT_WRAP)
+        self.wrap_slider.set(DEFAULT_WRAP)
+        self.wrap_label.config(text=str(DEFAULT_WRAP))
+        self.text.config(width=DEFAULT_WRAP)
+
+        self.bionic_var.set(DEFAULT_BIONIC_ENABLED)
+        self.bionic_intensity.set(DEFAULT_BIONIC_INTENSITY)
+        self.bionic_slider.set(DEFAULT_BIONIC_INTENSITY)
+        self.bionic_label.config(text=f"{int(DEFAULT_BIONIC_INTENSITY)}%")
+
+        self.word_spacing.set(0)
+        self.word_spacing_slider.set(0)
+        self.word_spacing_label.config(text="0")
+
+        self.line_spacing.set(0)
+        self.line_spacing_slider.set(0)
+        self.line_spacing_label.config(text="0")
+        self.text.tag_configure("linespace", spacing1=0, spacing2=0, spacing3=0)
+        self.text.tag_add("linespace", "1.0", "end")
+
+        self.font_size.set(DEFAULT_FONT_SIZE)
+        self.theme_name.set("Cream")
+        self._custom_colours = None
+        self.apply_settings()
+        self.status.config(text="Reset to last baseline.")
+        self._update_stats_from_text()
+        self.save_settings()
+        self._update_current_line_highlight()
+
+    # ---------- TTS ----------
+    def speak_text(self):
+        if not (TTS_AVAILABLE and self.tts_engine):
+            messagebox.showinfo("Text-to-Speech", "pyttsx3 is not installed or failed to initialize.")
+            return
+        if self.tts_running:
+            messagebox.showinfo("Speaking", "Already speaking. Press 'Stop Speaking' to stop.")
+            return
+        try:
+            sel_text = self.text.get("sel.first", "sel.last")
+            text_to_read = sel_text if sel_text.strip() else self.text.get("1.0", "end-1c")
+        except tk.TclError:
+            text_to_read = self.text.get("1.0", "end-1c")
+        if not text_to_read.strip():
+            return
+
+        def worker():
+            try:
+                self.tts_running = True
+                self.tts_engine.stop()
+                self.tts_engine.say(text_to_read)
+                self.tts_engine.runAndWait()
+            except Exception:
+                pass
+            finally:
+                self.tts_running = False
+
+        self.tts_thread = threading.Thread(target=worker, daemon=True)
+        self.tts_thread.start()
+        self.status.config(text="Speaking…")
+
+    def stop_speaking(self):
+        if self.tts_engine:
+            try:
+                self.tts_engine.stop()
+            except Exception:
+                pass
+        self.tts_running = False
+        self.status.config(text="Stopped speaking.")
+
+    # ---------- Text change hooks ----------
+    def _on_text_modified(self, _=None):
+        try:
+            self.text.edit_modified(False)
+        except Exception:
+            pass
+        self._update_stats_from_text()
+
+    def _update_stats_from_text(self):
+        txt = self.text.get("1.0", "end-1c")
+        words = re.findall(r"\w+", txt, flags=re.UNICODE)
+        chars = len(txt)
+        lines = int(self.text.index("end-1c").split(".")[0])
+        self.stats.config(text=f"{len(words)} words | {chars} chars | {lines} lines")
+
+    # ---------- Focus Reading Mode ----------
+    def start_focus_mode(self):
+        content = self.text.get("1.0", "end-1c").strip()
+        if not content:
+            return
+        unit = self.focus_unit.get()
+        wpm = clamp(int(self.wpm.get()), 80, 600)
+
+        FocusWindow(self, content, unit=unit, wpm=wpm,
+                    bg=self.text.cget("bg"), fg=self.text.cget("fg"),
+                    font_family=self.font_family.get(), font_size=int(self.font_size.get()))
+
+    # ---------- Cleanup ----------
+    def _on_close(self):
+        try:
+            self.stop_speaking()
+            if self.tts_engine:
+                self.tts_engine.stop()
+        except Exception:
+            pass
+        self.save_settings()
+        self.destroy()
+
+
+class FocusWindow(tk.Toplevel):
+    """Full-screen focus view that paces words/sentences at adjustable WPM."""
+    def __init__(self, master: DyslexiaTextTool, text: str, unit: str, wpm: int,
+                 bg: str, fg: str, font_family: str, font_size: int):
+        super().__init__(master)
+        self.master = master
+        self.overrideredirect(False)
+        self.attributes("-fullscreen", True)
+        self.configure(bg=bg)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<space>", self._toggle_pause)
+
+        # Controls bar
+        top = tk.Frame(self, bg=bg)
+        top.pack(side="top", fill="x")
+        lbl = tk.Label(top, text=f"Focus Mode — {unit.capitalize()} at {wpm} WPM — space: pause/resume, esc: exit",
+                       bg=bg, fg=fg, font=(font_family, max(12, font_size-2)))
+        lbl.pack(pady=10)
+
+        # Display label
+        self.display = tk.Label(self, text="", bg=bg, fg=fg, font=(font_family, max(24, int(font_size*2.0))))
+        self.display.pack(expand=True)
+
+        # Prepare tokens
+        if unit == FOCUS_UNIT_SENTENCE:
+            # Split by sentence end
+            self.tokens = self._split_sentences(text)
+        else:
+            # Words
+            self.tokens = re.findall(r"\S+|\n", text)
+
+        self.index = 0
+        self.paused = False
+        self.unit = unit
+        self.wpm = wpm
+        self.after_id = None
+
+        # Kick off
+        self._schedule_next()
+
+    def _split_sentences(self, text: str):
+        # Very light sentence split on ., !, ? keeping punctuation
+        parts = re.split(r'(?<=[.!?])\s+', text)
+        return [p.strip() for p in parts if p.strip()]
+
+    def _toggle_pause(self, _=None):
+        self.paused = not self.paused
+        if not self.paused:
+            self._schedule_next()
+        else:
+            if self.after_id:
+                try:
+                    self.after_cancel(self.after_id)
+                except Exception:
+                    pass
+                self.after_id = None
+
+    def _schedule_next(self):
+        if self.paused:
+            return
+        if self.index >= len(self.tokens):
+            self.display.config(text="— End —")
+            return
+
+        token = self.tokens[self.index]
+        self.display.config(text=token)
+        self.index += 1
+
+        # Delay based on WPM
+        # Words per minute -> ms per word; sentences get a bit longer delay
+        ms_per_word = int(60000 / max(1, self.wpm))
+        delay = ms_per_word
+        if self.unit == FOCUS_UNIT_SENTENCE:
+            # crude estimate: scale by number of words in sentence
+            delay = ms_per_word * max(1, len(re.findall(r"\w+", token)))
+        else:
+            # add small pause after punctuation
+            if re.search(r"[.,;:!?]$", token):
+                delay = int(ms_per_word * 1.6)
+
+        self.after_id = self.after(delay, self._schedule_next)
+
+
+# ---- main ----
+if __name__ == "__main__":
+    app = DyslexiaTextTool()
+    app.mainloop()
